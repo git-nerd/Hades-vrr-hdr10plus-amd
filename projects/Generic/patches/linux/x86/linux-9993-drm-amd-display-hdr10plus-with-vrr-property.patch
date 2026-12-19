@@ -1,0 +1,75 @@
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Subject: [PATCH] drm/amd/display: HDR10PLUS_WITH_VRR, HDR10+ next to the
+ VTEM packet
+
+DC sends the HDR10+ vendor InfoFrame in a generic packet slot of its own
+(linux-9953: HDMI packet 7 on DIO, 13 on HPO FRL), next to the VTEM
+extended metadata packet of HDMI VRR (6, resp. 12) and the HF-VSIF
+(5, resp. 11). Nothing contends for a slot, the stream state holds both
+packets, and resource_build_info_frame() builds both on every info frame
+update. Userspace cannot know that: Kodi's "Video at its own rate with
+VRR" takes HDR10+ only where the connector says so
+(NV_HDR10PLUS_WITH_VRR of nvidia-drm, RTX 40/50), so on AMD an HDR10+
+video always changes the mode.
+
+Say it the same way, without the vendor prefix: a read-only connector
+property HDR10PLUS_WITH_VRR, 1 where HDR10PLUS_VSIF is offered and the
+VTEM packet has a slot of its own next to it: DCN 2 and later, not eDP.
+DCN 1 programs no VTEM packet on DIO and is left out until that is
+looked at. DisplayPort is left out for now: QMS and HDMI VRR are HDMI
+features, and the DP adaptive sync SDP next to GSP6 is a separate check.
+
+No packet, sequencer or atomic-check change: HDR10PLUS_VSIF is already
+refused only with the Dolby Vision tunnel and on links that do not
+carry it, never for VRR.
+
+Not run on a GPU. Whether a sink takes VTEM and the HDR10+ InfoFrame in
+the same frame (HDR10+ GAMING territory; AMD never shipped it on
+Windows) is for hardware to say: the packet log (linux-9980) shows both
+packets, the display shows the rest.
+---
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -4361,5 +4361,41 @@
+ 		if (adev->dm.hdcp_workqueue)
+ 			drm_connector_attach_content_protection_property(&aconnector->base, true);
+ 	}
++
++	/*
++	 * Hades: HDR10PLUS_WITH_VRR, read-only: 1 where the HDR10+ packet has a generic
++	 * slot of its own next to the VTEM packet of HDMI VRR (amdgpu_dm_hdr10plus.h:
++	 * HDMI 7 next to VTEM 6 on DIO, 13 next to 12 on HPO FRL), so that userspace
++	 * may keep the mode of the menus for an HDR10+ video at its own rate, as it
++	 * does where nvidia-drm says NV_HDR10PLUS_WITH_VRR. DCN 2 and later: DCN 1
++	 * programs no VTEM packet on DIO. HDMI only for now. Outside the block above
++	 * (HDMIA/DisplayPort/eDP) so that HDMIB reaches it too.
++	 */
++	if ((connector_type == DRM_MODE_CONNECTOR_HDMIA ||
++	     connector_type == DRM_MODE_CONNECTOR_HDMIB) &&
++	    adev->dm.dc && adev->dm.dc->ctx->dce_version >= DCN_VERSION_2_0) {
++		struct drm_property *prop;
++
++		/* HDMIB is outside the block above that attaches HDR10PLUS_VSIF */
++		if (connector_type == DRM_MODE_CONNECTOR_HDMIB)
++			drm_connector_attach_hdr10plus_vsif_property(&aconnector->base);
++
++		prop = drm_property_create_range(adev_to_drm(adev),
++						 DRM_MODE_PROP_IMMUTABLE,
++						 "HDR10PLUS_WITH_VRR", 0, 1);
++		if (prop)
++			drm_object_attach_property(&aconnector->base.base,
++						   prop, 1);
++		drm_dbg_kms(aconnector->base.dev,
++			    "HDR10PLUS_WITH_VRR: %s type %d dce_version 0x%x: %s\n",
++			    aconnector->base.name, connector_type,
++			    adev->dm.dc->ctx->dce_version,
++			    prop ? "attached, 1" : "property create failed");
++	} else {
++		drm_dbg_kms(aconnector->base.dev,
++			    "HDR10PLUS_WITH_VRR: %s type %d dce_version 0x%x: not offered\n",
++			    aconnector->base.name, connector_type,
++			    adev->dm.dc ? adev->dm.dc->ctx->dce_version : 0);
++	}
+ 
+ 	if (connector_type == DRM_MODE_CONNECTOR_eDP) {
